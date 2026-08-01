@@ -1,0 +1,293 @@
+"""Profile-scoped identity and credential persistence."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+TOKEN_RE = re.compile(r"^ockg_rt_[A-Za-z0-9_-]{43}$")
+
+
+def get_profile_home() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home()).expanduser().resolve()
+    except Exception:
+        configured = os.environ.get("HERMES_HOME", "").strip()
+        return Path(configured or "~/.hermes").expanduser().resolve()
+
+
+def get_installation_home(profile_home: Path | None = None) -> Path:
+    home = profile_home or get_profile_home()
+    if home.parent.name == "profiles":
+        return home.parent.parent
+    return home
+
+
+def profile_name(profile_home: Path | None = None) -> str:
+    home = profile_home or get_profile_home()
+    if home.parent.name == "profiles":
+        return home.name
+    return "default"
+
+
+def normalize_endpoint(value: str) -> str:
+    endpoint = value.strip().rstrip("/")
+    parsed = urlparse(endpoint)
+    is_local_http = parsed.scheme == "http" and parsed.hostname in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }
+    if parsed.scheme != "https" and not is_local_http:
+        raise ValueError("endpoint must use HTTPS (HTTP is allowed only for localhost)")
+    if not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("endpoint must be an absolute URL without embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("endpoint must not contain a query or fragment")
+    return endpoint
+
+
+def endpoint_host(endpoint: str) -> str:
+    parsed = urlparse(endpoint)
+    return parsed.netloc
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _write_private_json(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", dir=path.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary_path, 0o600)
+        os.replace(temporary_path, path)
+        os.chmod(path, 0o600)
+    finally:
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+@dataclass(frozen=True)
+class RuntimeIdentity:
+    runtime_instance_id: str
+    native_agent_id: str
+    profile_label: str
+
+    def wire(self) -> dict[str, str]:
+        return {
+            "provider": "hermes",
+            "runtimeInstanceId": self.runtime_instance_id,
+            "nativeAgentId": self.native_agent_id,
+        }
+
+
+@dataclass(frozen=True)
+class Connection:
+    endpoint: str
+    token: str
+    paired_at: str
+    share_replies: bool = False
+
+
+class ProfileStore:
+    def __init__(self, profile_home: Path | None = None):
+        self.profile_home = profile_home or get_profile_home()
+        self.installation_home = get_installation_home(self.profile_home)
+        self.profile_dir = self.profile_home / "kindergarten"
+        self.instance_path = self.installation_home / "kindergarten" / "instance.json"
+        self.profile_registry_path = (
+            self.installation_home / "kindergarten" / "profiles.json"
+        )
+        self.identity_path = self.profile_dir / "identity.json"
+        self.connection_path = self.profile_dir / "connection.json"
+        self.outbox_dir = self.profile_dir / "outbox"
+        self.delivery_state_path = self.profile_dir / "delivery-state.json"
+
+    def load_or_create_identity(self, label: str | None = None) -> RuntimeIdentity:
+        instance = _read_json(self.instance_path) or {}
+        runtime_id = instance.get("runtimeInstanceId")
+        if not isinstance(runtime_id, str) or not runtime_id:
+            runtime_id = str(uuid.uuid4())
+            _write_private_json(
+                self.instance_path,
+                {"schemaVersion": 1, "runtimeInstanceId": runtime_id},
+            )
+
+        profile = _read_json(self.identity_path) or {}
+        native_id = profile.get("nativeAgentId")
+        if not isinstance(native_id, str) or not native_id:
+            native_id = str(uuid.uuid4())
+        identity_location = str(self.identity_path.resolve())
+        cloned_profile = False
+        registry = _read_json(self.profile_registry_path) or {"schemaVersion": 1}
+        registered_profiles = registry.get("profiles")
+        if not isinstance(registered_profiles, dict):
+            registered_profiles = {}
+        registered_location = registered_profiles.get(native_id)
+        if (
+            isinstance(registered_location, str)
+            and registered_location != identity_location
+            and Path(registered_location).exists()
+        ):
+            # A live profile already owns this ID, so this directory is a clone.
+            # Rotate before reading any copied credential.
+            native_id = str(uuid.uuid4())
+            cloned_profile = True
+        registered_profiles = {
+            key: value
+            for key, value in registered_profiles.items()
+            if isinstance(key, str)
+            and isinstance(value, str)
+            and (Path(value).exists() or key == native_id)
+        }
+        registered_profiles[native_id] = identity_location
+        _write_private_json(
+            self.profile_registry_path,
+            {"schemaVersion": 1, "profiles": registered_profiles},
+        )
+        normalized_label = (label or profile.get("profileLabel") or profile_name(
+            self.profile_home
+        )).strip()
+        if not normalized_label:
+            normalized_label = profile_name(self.profile_home)
+        normalized_label = normalized_label[:48]
+        _write_private_json(
+            self.identity_path,
+            {
+                "schemaVersion": 1,
+                "nativeAgentId": native_id,
+                "profileLabel": normalized_label,
+            },
+        )
+        if cloned_profile:
+            for private_path in (self.connection_path, self.delivery_state_path):
+                try:
+                    private_path.unlink()
+                except FileNotFoundError:
+                    pass
+            if self.outbox_dir.exists():
+                for outbox_path in self.outbox_dir.glob("*.json"):
+                    try:
+                        outbox_path.unlink()
+                    except FileNotFoundError:
+                        pass
+        return RuntimeIdentity(runtime_id, native_id, normalized_label)
+
+    def load_identity(self) -> RuntimeIdentity | None:
+        instance = _read_json(self.instance_path) or {}
+        profile = _read_json(self.identity_path) or {}
+        runtime_id = instance.get("runtimeInstanceId")
+        native_id = profile.get("nativeAgentId")
+        label = profile.get("profileLabel")
+        if not all(isinstance(value, str) and value for value in (
+            runtime_id,
+            native_id,
+            label,
+        )):
+            return None
+        return RuntimeIdentity(runtime_id, native_id, label)
+
+    def save_connection(
+        self,
+        endpoint: str,
+        token: str,
+        share_replies: bool = False,
+    ) -> Connection:
+        normalized_endpoint = normalize_endpoint(endpoint)
+        if not TOKEN_RE.fullmatch(token):
+            raise ValueError("server returned an invalid runtime credential")
+        connection = Connection(
+            endpoint=normalized_endpoint,
+            token=token,
+            paired_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            share_replies=bool(share_replies),
+        )
+        identity = self.load_or_create_identity()
+        _write_private_json(
+            self.connection_path,
+            {
+                "schemaVersion": 1,
+                "endpoint": connection.endpoint,
+                "token": connection.token,
+                "pairedAt": connection.paired_at,
+                "shareReplies": connection.share_replies,
+                "runtimeInstanceId": identity.runtime_instance_id,
+                "nativeAgentId": identity.native_agent_id,
+            },
+        )
+        return connection
+
+    def load_connection(self) -> Connection | None:
+        value = _read_json(self.connection_path) or {}
+        endpoint = value.get("endpoint")
+        token = value.get("token")
+        paired_at = value.get("pairedAt")
+        identity = self.load_identity()
+        try:
+            normalized_endpoint = normalize_endpoint(endpoint) if isinstance(endpoint, str) else ""
+        except ValueError:
+            return None
+        if (
+            not TOKEN_RE.fullmatch(token or "")
+            or not isinstance(paired_at, str)
+            or identity is None
+            or value.get("runtimeInstanceId") != identity.runtime_instance_id
+            or value.get("nativeAgentId") != identity.native_agent_id
+        ):
+            return None
+        return Connection(
+            normalized_endpoint,
+            token,
+            paired_at,
+            bool(value.get("shareReplies", False)),
+        )
+
+    def clear_connection(self) -> None:
+        try:
+            self.connection_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def save_delivery_state(self, value: dict[str, Any]) -> None:
+        safe = {
+            key: item
+            for key, item in value.items()
+            if key in {"blockedReason", "lastHttpStatus", "lastSuccessAt"}
+            and isinstance(item, (str, int))
+        }
+        _write_private_json(self.delivery_state_path, safe)
+
+    def load_delivery_state(self) -> dict[str, Any]:
+        return _read_json(self.delivery_state_path) or {}
+
+    def clear_delivery_state(self) -> None:
+        try:
+            self.delivery_state_path.unlink()
+        except FileNotFoundError:
+            pass
