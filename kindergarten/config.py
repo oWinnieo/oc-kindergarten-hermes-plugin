@@ -199,6 +199,29 @@ class ProfileStore:
                         pass
         return RuntimeIdentity(runtime_id, native_id, normalized_label)
 
+    def registered_profile_homes(self) -> dict[str, Path]:
+        """Profile homes on this installation, keyed by kindergarten nativeAgentId.
+
+        Reads only the installation registry and each profile's identity file (no
+        credentials). Stale entries whose identity no longer matches are skipped.
+        """
+        registry = _read_json(self.profile_registry_path) or {}
+        entries = registry.get("profiles")
+        result: dict[str, Path] = {}
+        if not isinstance(entries, dict):
+            return result
+        for native_id, location in entries.items():
+            if not isinstance(native_id, str) or not isinstance(location, str):
+                continue
+            identity_path = Path(location)
+            if identity_path.name != "identity.json" or identity_path.parent.name != "kindergarten":
+                continue
+            profile_home = identity_path.parent.parent
+            identity = ProfileStore(profile_home).load_identity()
+            if identity is not None and identity.native_agent_id == native_id:
+                result[native_id] = profile_home
+        return result
+
     def load_identity(self) -> RuntimeIdentity | None:
         instance = _read_json(self.instance_path) or {}
         profile = _read_json(self.identity_path) or {}

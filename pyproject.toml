@@ -1,6 +1,6 @@
 [project]
 name = "oc-kindergarten-hermes-plugin"
-version = "0.1.0b1"
+version = "0.1.0b2"
 description = "Privacy-preserving Hermes lifecycle bridge for OC Kindergarten"
 requires-python = ">=3.11"
 license = { text = "MIT" }

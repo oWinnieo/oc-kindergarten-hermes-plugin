@@ -13,6 +13,8 @@ from typing import Any
 from . import PLUGIN_VERSION, SUPPORTED_HERMES_PACKAGE, SUPPORTED_HERMES_RELEASE
 from .client import KindergartenClient
 from .config import ProfileStore, endpoint_host, normalize_endpoint, profile_name
+
+NATIVE_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 from .outbox import SerialOutbox
 
 PAIRING_CODE_RE = re.compile(r"^[0-9A-F]{20}$")
@@ -47,8 +49,21 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
 
     status = commands.add_parser("status", help="Show non-sensitive status")
     status.add_argument("--json", action="store_true", dest="json_output")
+    status.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_profiles",
+        help="List every profile on this installation with its kindergarten identity",
+    )
 
-    commands.add_parser("unpair", help="Remove only this profile's local credential")
+    unpair = commands.add_parser(
+        "unpair", help="Remove one profile's local credential (default: this profile)"
+    )
+    unpair.add_argument(
+        "--agent",
+        default="",
+        help="Kindergarten nativeAgentId of the profile to unpair (see status --all)",
+    )
 
     doctor = commands.add_parser("doctor", help="Check profile-local setup")
     doctor.add_argument("--json", action="store_true", dest="json_output")
@@ -61,9 +76,11 @@ def kindergarten_command(args: argparse.Namespace) -> int:
     if command == "pair":
         return _cmd_pair(args)
     if command == "status":
+        if getattr(args, "all_profiles", False):
+            return _cmd_status_all(bool(getattr(args, "json_output", False)))
         return _cmd_status(bool(getattr(args, "json_output", False)))
     if command == "unpair":
-        return _cmd_unpair()
+        return _cmd_unpair(str(getattr(args, "agent", "") or ""))
     if command == "doctor":
         return _cmd_doctor(bool(getattr(args, "json_output", False)))
     print("usage: hermes kindergarten {pair,status,unpair,doctor}")
@@ -140,6 +157,8 @@ def _safe_status() -> dict[str, Any]:
     return {
         "provider": "hermes",
         "profile": identity.profile_label if identity else profile_name(store.profile_home),
+        "profileName": profile_name(store.profile_home),
+        "nativeAgentId": identity.native_agent_id if identity else None,
         "paired": connection is not None,
         "endpointHost": endpoint_host(connection.endpoint) if connection else None,
         "shareReplies": connection.share_replies if connection else False,
@@ -167,12 +186,78 @@ def _cmd_status(json_output: bool) -> int:
     return 0
 
 
-def _cmd_unpair() -> int:
-    store = ProfileStore()
+def _all_profiles_status() -> dict[str, Any]:
+    current = ProfileStore()
+    current_identity = current.load_identity()
+    homes = current.registered_profile_homes()
+    if current_identity is not None:
+        homes.setdefault(current_identity.native_agent_id, current.profile_home)
+    profiles = []
+    for native_id, home in homes.items():
+        store = ProfileStore(home)
+        identity = store.load_identity()
+        profiles.append(
+            {
+                "profileName": profile_name(home),
+                "profile": identity.profile_label if identity else profile_name(home),
+                "nativeAgentId": native_id,
+                "paired": store.load_connection() is not None,
+                "current": home == current.profile_home,
+            }
+        )
+    profiles.sort(key=lambda item: (item["profileName"], item["nativeAgentId"]))
+    return {"provider": "hermes", "pluginVersion": PLUGIN_VERSION, "profiles": profiles}
+
+
+def _cmd_status_all(json_output: bool) -> int:
+    value = _all_profiles_status()
+    if json_output:
+        print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+        return 0
+    if not value["profiles"]:
+        print("No Hermes profile on this installation has a kindergarten identity yet.")
+        return 0
+    for item in value["profiles"]:
+        marker = " (current)" if item["current"] else ""
+        print(
+            f"profile: {item['profileName']}{marker}  nativeAgentId: {item['nativeAgentId']}"
+            f"  paired: {item['paired']}"
+        )
+    return 0
+
+
+def _clear_profile(store: ProfileStore) -> None:
     store.clear_connection()
     SerialOutbox(store).clear()
     store.clear_delivery_state()
-    print("Unpaired this Hermes profile locally. Other profiles were not changed.")
+
+
+def _cmd_unpair(agent: str = "") -> int:
+    agent = agent.strip()
+    if not agent:
+        _clear_profile(ProfileStore())
+        print("Unpaired this Hermes profile locally. Other profiles were not changed.")
+        return 0
+    if not NATIVE_AGENT_ID_RE.fullmatch(agent):
+        print("Unpair failed: --agent must be a nativeAgentId from 'status --all'.")
+        return 2
+    current = ProfileStore()
+    homes = current.registered_profile_homes()
+    current_identity = current.load_identity()
+    if current_identity is not None:
+        homes.setdefault(current_identity.native_agent_id, current.profile_home)
+    home = homes.get(agent)
+    if home is None:
+        print(
+            "No Hermes profile on this installation has that kindergarten identity. "
+            "Nothing changed."
+        )
+        return 0
+    _clear_profile(ProfileStore(home))
+    print(
+        f"Unpaired Hermes profile '{profile_name(home)}' locally. "
+        "Other profiles were not changed."
+    )
     return 0
 
 

@@ -1,5 +1,5 @@
 name: oc-kindergarten
-version: 0.1.0-beta.1
+version: 0.1.0-beta.2
 description: Privacy-preserving Hermes lifecycle bridge for OC Kindergarten
 author: oWinnieo
 provides_hooks:

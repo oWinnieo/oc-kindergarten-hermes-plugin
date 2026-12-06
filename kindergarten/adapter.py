@@ -82,6 +82,9 @@ class KindergartenHookAdapter:
         identity = self.store.load_identity()
         if identity is None:
             return
+        # The Gateway may have started before this profile was paired; start the
+        # delivery thread on first use so pairing does not need a Gateway restart.
+        self.outbox.start()
         self.outbox.enqueue(self._event(identity, hook, data or {}))
 
     @staticmethod
