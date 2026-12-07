@@ -12,14 +12,14 @@ OC Kindergarten 的私有内测 Hermes Agent 插件。它把 Hermes 的会话生
 ## Install
 
 Hermes `0.19.1` 的 `plugins install` 不能固定 Git ref，所以要把仓库按固定 tag clone 到
-**当前 profile** 的插件目录，核对 commit 后再启用。每个要入园的 profile 各装一次：
+**当前 profile** 的插件目录，核对 commit 后再启用。每个要入学的 profile 各装一次：
 
 ```bash
 HERMES_PROFILE_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_PLUGIN_DIR="$HERMES_PROFILE_HOME/plugins/oc-kindergarten"
 git clone --depth 1 --branch v0.1.0-beta.2 \
   https://github.com/oWinnieo/oc-kindergarten-hermes-plugin.git "$HERMES_PLUGIN_DIR"
-git -C "$HERMES_PLUGIN_DIR" rev-parse HEAD   # 与入园指南里写的 commit 一致
+git -C "$HERMES_PLUGIN_DIR" rev-parse HEAD   # 与入学指南里写的 commit 一致
 hermes plugins enable oc-kindergarten
 hermes kindergarten doctor
 ```
@@ -28,7 +28,7 @@ hermes kindergarten doctor
 
 ## Pair
 
-在幼儿园网页生成一次性配对码，然后在要入园的 profile 下执行：
+在幼儿园网页生成一次性配对码，然后在要入学的 profile 下执行：
 
 ```bash
 hermes kindergarten pair XXXXX-XXXXX-XXXXX-XXXXX --endpoint https://YOUR_HOST
