@@ -44,7 +44,8 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     pair.add_argument(
         "--share-replies",
         action="store_true",
-        help="Opt in to sanitized 280-character outgoing reply bubbles",
+        default=None,
+        help="Follow the owner setting in Kirara (legacy flag, now automatic)",
     )
 
     status = commands.add_parser("status", help="Show non-sensitive status")
@@ -137,7 +138,7 @@ def _cmd_pair(args: argparse.Namespace) -> int:
         print("Pairing failed: server identity response does not match this profile.")
         return 1
     try:
-        store.save_connection(endpoint, token, bool(args.share_replies))
+        store.save_connection(endpoint, token, args.share_replies is not False)
     except ValueError:
         print("Pairing failed: server credential is invalid.")
         return 1
@@ -161,7 +162,7 @@ def _safe_status() -> dict[str, Any]:
         "nativeAgentId": identity.native_agent_id if identity else None,
         "paired": connection is not None,
         "endpointHost": endpoint_host(connection.endpoint) if connection else None,
-        "shareReplies": connection.share_replies if connection else False,
+        "replyPolicy": "owner" if connection and connection.share_replies else "disabled",
         "pluginVersion": PLUGIN_VERSION,
         "hermesVersion": _hermes_version(),
         "supportedHermesRelease": SUPPORTED_HERMES_RELEASE,

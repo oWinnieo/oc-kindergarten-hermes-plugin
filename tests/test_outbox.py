@@ -43,6 +43,37 @@ class SerialOutboxTest(unittest.TestCase):
         outbox.start = lambda: None
         return store, client, outbox
 
+    def test_previews_require_fresh_consent_and_never_persist(self):
+        for enabled in (True, False):
+            with tempfile.TemporaryDirectory() as temporary:
+                store, client, outbox = self._outbox(
+                    temporary, [HttpOutcome(503, "server_error"), HttpOutcome(200, "success")]
+                )
+                store.save_connection("https://kindergarten.example", TOKEN, share_replies=True)
+                client.allows_preview = lambda event, token: enabled
+                event = dict(payload(1), hook="post_llm_call", data={"messageContent": "example reply"})
+                outbox.enqueue(event)
+                path = next(store.outbox_dir.glob("*.json"))
+                self.assertNotIn("example reply", path.read_text())
+                outbox.flush_once()
+                self.assertEqual("messageContent" in client.calls[0][0]["data"], enabled)
+                self.assertNotIn("example reply", path.read_text())
+                outbox.clock = lambda: 999.0
+                outbox.flush_once()
+                self.assertNotIn("messageContent", client.calls[1][0]["data"])
+
+    def test_consent_request_is_contentless_and_strict(self):
+        from unittest.mock import Mock
+        from kindergarten.client import KindergartenClient
+        client = KindergartenClient("https://kindergarten.example")
+        for status, value in [(200, True), (200, "true"), (403, True), (200, False)]:
+            client._post = Mock(return_value=HttpOutcome(status, "result", {"enabled": value}))
+            allowed = client.allows_preview({"data": {"messageContent": "private"}}, TOKEN)
+            self.assertEqual(allowed, status == 200 and value is True)
+            self.assertNotIn("data", client._post.call_args.args[1])
+        client._post = Mock(side_effect=TimeoutError())
+        self.assertFalse(client.allows_preview({}, TOKEN))
+
     def test_success_is_serial_and_removes_event(self):
         with tempfile.TemporaryDirectory() as temporary:
             store, client, outbox = self._outbox(
