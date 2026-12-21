@@ -181,6 +181,47 @@ class MigrationTest(unittest.TestCase):
                 self.assertEqual(status["legacyMigration"], "migrated_earlier")
                 self.assertIn(status["legacyPlugin"], {"unknown", "enabled"})
 
+    def test_retired_hosts_are_rewritten_and_others_untouched(self):
+        from kindergarten.config import rewrite_legacy_host
+
+        cases = {
+            "https://kindergarten-dev.rococo.dev": "https://dev.kirara.ing",
+            "https://kindergarten-dev.rococo.dev/base/x?q=1":
+                "https://dev.kirara.ing/base/x?q=1",
+            "https://kindergarten.rococo.dev:443/api": "https://kirara.ing:443/api",
+            "https://KINDERGARTEN.rococo.dev": "https://kirara.ing",
+            "https://kirara.ing": "https://kirara.ing",
+            "https://other.rococo.dev": "https://other.rococo.dev",
+            "https://kindergarten.rococo.dev.evil.example":
+                "https://kindergarten.rococo.dev.evil.example",
+            "https://evil.example/kindergarten.rococo.dev":
+                "https://evil.example/kindergarten.rococo.dev",
+        }
+        for before, after in cases.items():
+            self.assertEqual(rewrite_legacy_host(before)[0], after, before)
+        for old_host, new_host in (
+            ("kindergarten-dev.rococo.dev", "dev.kirara.ing"),
+            ("kindergarten.rococo.dev", "kirara.ing"),
+        ):
+            with tempfile.TemporaryDirectory() as temporary:
+                home = Path(temporary) / ".hermes"
+                legacy_profile(home)
+                path = home / "kindergarten" / "connection.json"
+                value = json.loads(path.read_text())
+                value["endpoint"] = f"https://{old_host}"
+                write(path, value)
+                store = ProfileStore(home)
+                result = migrate_profile(store)
+                self.assertEqual(result["endpointRewrite"], f"{old_host} -> {new_host}")
+                self.assertEqual(store.load_connection().endpoint, f"https://{new_host}")
+                self.assertIn(new_host, store.connection_path.read_text())
+                # An already-stored new connection is rewritten when loaded.
+                raw = json.loads(store.connection_path.read_text())
+                raw["endpoint"] = f"https://{old_host}"
+                write(store.connection_path, raw)
+                self.assertEqual(store.load_connection().endpoint, f"https://{new_host}")
+                self.assertEqual(store.endpoint_rewrite(), f"{old_host} -> {new_host}")
+
     def test_legacy_plugin_state_reads_config(self):
         from kindergarten.migration import legacy_plugin_state
 

@@ -159,6 +159,9 @@ hermes kirara status
 - 只在新位置 `kirara/` **还没有配对**时才迁移，已有的新配对永远不会被覆盖；
 - 原样复制凭据、安装实例 ID、`nativeAgentId`、profile 名称、地址和本机回复预览开关，
   服务器看到的仍是同一个 Agent；文件权限为 `600`，目录为 `700`；
+- 旧地址 `kindergarten-dev.rococo.dev` 改成 `dev.kirara.ing`，`kindergarten.rococo.dev` 改成
+  `kirara.ing`（只换主机名，其余不变；插件不跟随跳转）。已保存在新位置的旧地址读取时同样改写，
+  `status` 的 `endpointRewrite` 会显示；
 - 旧的待发送队列不搬：里面是过期事件，0.1.x 还可能存过明文回复预览。迁移时只把旧队列里的
   明文 `messageContent` 删掉，其余旧文件原样保留，方便回退；
 - 只迁移一次。迁移后如果在新插件里 `unpair`，下次启动不会再搬回来

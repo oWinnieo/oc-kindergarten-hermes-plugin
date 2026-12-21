@@ -217,6 +217,7 @@ def _safe_status() -> dict[str, Any]:
         "nativeAgentId": identity.native_agent_id if identity else None,
         "paired": connection is not None,
         "endpointHost": endpoint_host(connection.endpoint) if connection else None,
+        "endpointRewrite": store.endpoint_rewrite() if connection else None,
         "replyPolicy": "owner" if connection and connection.share_replies else "disabled",
         "shareReplies": connection.share_replies if connection else None,
         "pluginVersion": PLUGIN_VERSION,
@@ -309,6 +310,8 @@ def _cmd_migrate(dry_run: bool, all_profiles: bool, force: bool, json_output: bo
                 f"profile: {item['profileName']}  nativeAgentId: {agent}  "
                 f"status: {item['status']} ({notes.get(item['status'], '')})"
             )
+            if item.get("endpointRewrite"):
+                print(f"  endpoint host: {item['endpointRewrite']}")
             scrubbed = item.get("legacyPreviewsScrubbed") or 0
             if scrubbed:
                 verb = "would remove" if dry_run else "removed"

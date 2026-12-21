@@ -21,6 +21,7 @@ from .config import (
     get_installation_home,
     normalize_endpoint,
     profile_name,
+    rewrite_legacy_host,
     write_private_json,
 )
 
@@ -70,6 +71,7 @@ def read_legacy_pairing(profile_home: Path) -> dict[str, Any] | None:
         and connection.get("nativeAgentId") == native_id
     ):
         return None
+    endpoint, old_host, new_host = rewrite_legacy_host(endpoint)
     try:
         normalize_endpoint(endpoint)
     except ValueError:
@@ -77,6 +79,7 @@ def read_legacy_pairing(profile_home: Path) -> dict[str, Any] | None:
     if not isinstance(label, str) or not label.strip():
         label = profile_name(profile_home)
     return {
+        "endpointRewrite": f"{old_host} -> {new_host}" if old_host else None,
         "runtimeInstanceId": runtime_id,
         "nativeAgentId": native_id,
         "profileLabel": label.strip()[:48],
@@ -209,6 +212,8 @@ def migrate_profile(
         return result
     native_id = legacy["nativeAgentId"]
     result["nativeAgentId"] = native_id
+    if legacy["endpointRewrite"]:
+        result["endpointRewrite"] = legacy["endpointRewrite"]
     owner = store.registered_profile_homes().get(native_id)
     if owner is not None and owner.resolve() != store.profile_home.resolve():
         # Another profile already uses this identity under the new plugin.

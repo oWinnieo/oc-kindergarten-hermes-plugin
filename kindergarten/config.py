@@ -24,6 +24,28 @@ DELIVERY_STATE_KEYS = {
     "lastErrorReason",
 }
 LAST_ERROR_KEYS = {"lastErrorAt", "lastErrorType", "lastErrorReason"}
+# Retired hosts now redirect or are gone, and the client refuses redirects.
+LEGACY_HOSTS = {
+    "kindergarten-dev.rococo.dev": "dev.kirara.ing",
+    "kindergarten.rococo.dev": "kirara.ing",
+}
+_LEGACY_HOST_RE = re.compile(
+    r"^(https?://)(kindergarten-dev\.rococo\.dev|kindergarten\.rococo\.dev)(?=[:/?#]|$)",
+    re.IGNORECASE,
+)
+
+
+def rewrite_legacy_host(url: str) -> tuple[str, str | None, str | None]:
+    """Swap a retired host for its Kirara host; keep everything else as is.
+
+    Returns (url, old_host, new_host); the hosts are None when nothing changed.
+    """
+    match = _LEGACY_HOST_RE.match(url)
+    if not match:
+        return url, None, None
+    old_host = match.group(2).lower()
+    new_host = LEGACY_HOSTS[old_host]
+    return match.group(1) + new_host + url[match.end():], old_host, new_host
 
 
 def get_profile_home() -> Path:
@@ -296,6 +318,8 @@ class ProfileStore:
     def load_connection(self) -> Connection | None:
         value = _read_json(self.connection_path) or {}
         endpoint = value.get("endpoint")
+        if isinstance(endpoint, str):
+            endpoint = rewrite_legacy_host(endpoint)[0]
         token = value.get("token")
         paired_at = value.get("pairedAt")
         identity = self.load_identity()
@@ -317,6 +341,14 @@ class ProfileStore:
             paired_at,
             bool(value.get("shareReplies", False)),
         )
+
+    def endpoint_rewrite(self) -> str | None:
+        """'old -> new' host names if the stored endpoint uses a retired host."""
+        endpoint = (_read_json(self.connection_path) or {}).get("endpoint")
+        if not isinstance(endpoint, str):
+            return None
+        _, old_host, new_host = rewrite_legacy_host(endpoint)
+        return f"{old_host} -> {new_host}" if old_host else None
 
     def set_share_replies(self, enabled: bool) -> bool:
         """Change only the local reply-sharing switch; keep the pairing as is."""
