@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import urllib.error
@@ -53,7 +54,8 @@ class KindergartenClient:
         try:
             result = self._post("/api/runtime/reply-consent", identity, token)
             return result.successful and (result.payload or {}).get("enabled") is True
-        except (OSError, ValueError, TimeoutError):
+        except Exception:
+            # Fail closed: without a clear yes, send status only.
             return False
 
     def send_event(self, payload: dict[str, Any], token: str) -> HttpOutcome:
@@ -89,7 +91,10 @@ class KindergartenClient:
                     _decode_json(body),
                 )
         except urllib.error.HTTPError as error:
-            body = error.read(65_537)
+            try:
+                body = error.read(65_537)
+            except Exception:
+                body = b""
             status = int(error.code)
             if status == 401:
                 category = "unauthorized"
@@ -108,5 +113,10 @@ class KindergartenClient:
             socket.timeout,
             ConnectionError,
             OSError,
+            http.client.HTTPException,
         ):
             return HttpOutcome(None, "network_error")
+        except Exception:
+            # Malformed responses or library surprises must not escape into
+            # the delivery thread; treat them like a retryable network error.
+            return HttpOutcome(None, "invalid_response")

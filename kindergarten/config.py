@@ -14,6 +14,16 @@ from typing import Any
 from urllib.parse import urlparse
 
 TOKEN_RE = re.compile(r"^ockg_rt_[A-Za-z0-9_-]{43}$")
+RUNTIME_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+DELIVERY_STATE_KEYS = {
+    "blockedReason",
+    "lastHttpStatus",
+    "lastSuccessAt",
+    "lastErrorAt",
+    "lastErrorType",
+    "lastErrorReason",
+}
+LAST_ERROR_KEYS = {"lastErrorAt", "lastErrorType", "lastErrorReason"}
 
 
 def get_profile_home() -> Path:
@@ -70,7 +80,8 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def _write_private_json(path: Path, value: dict[str, Any]) -> None:
+def write_private_json(path: Path, value: dict[str, Any]) -> None:
+    """Atomically write a 0600 JSON file inside a 0700 directory."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -91,6 +102,9 @@ def _write_private_json(path: Path, value: dict[str, Any]) -> None:
             temporary_path.unlink()
         except FileNotFoundError:
             pass
+
+
+_write_private_json = write_private_json
 
 
 @dataclass(frozen=True)
@@ -143,6 +157,14 @@ class ProfileStore:
         native_id = profile.get("nativeAgentId")
         if not isinstance(native_id, str) or not native_id:
             native_id = str(uuid.uuid4())
+        # Set only by the 0.1.x migration: the runtime instance ID the server
+        # bound this profile's credential to, if it differs from instance.json.
+        installation_runtime_id = runtime_id
+        runtime_override = profile.get("runtimeInstanceId")
+        if isinstance(runtime_override, str) and RUNTIME_ID_RE.fullmatch(runtime_override):
+            runtime_id = runtime_override
+        else:
+            runtime_override = None
         identity_location = str(self.identity_path.resolve())
         cloned_profile = False
         registry = _read_json(self.profile_registry_path) or {"schemaVersion": 1}
@@ -159,6 +181,8 @@ class ProfileStore:
             # Rotate before reading any copied credential.
             native_id = str(uuid.uuid4())
             cloned_profile = True
+            runtime_override = None
+            runtime_id = installation_runtime_id
         registered_profiles = {
             key: value
             for key, value in registered_profiles.items()
@@ -177,14 +201,14 @@ class ProfileStore:
         if not normalized_label:
             normalized_label = profile_name(self.profile_home)
         normalized_label = normalized_label[:48]
-        _write_private_json(
-            self.identity_path,
-            {
-                "schemaVersion": 1,
-                "nativeAgentId": native_id,
-                "profileLabel": normalized_label,
-            },
-        )
+        identity_value: dict[str, Any] = {
+            "schemaVersion": 1,
+            "nativeAgentId": native_id,
+            "profileLabel": normalized_label,
+        }
+        if runtime_override:
+            identity_value["runtimeInstanceId"] = runtime_override
+        _write_private_json(self.identity_path, identity_value)
         if cloned_profile:
             for private_path in (self.connection_path, self.delivery_state_path):
                 try:
@@ -226,6 +250,9 @@ class ProfileStore:
         instance = _read_json(self.instance_path) or {}
         profile = _read_json(self.identity_path) or {}
         runtime_id = instance.get("runtimeInstanceId")
+        runtime_override = profile.get("runtimeInstanceId")
+        if isinstance(runtime_override, str) and RUNTIME_ID_RE.fullmatch(runtime_override):
+            runtime_id = runtime_override
         native_id = profile.get("nativeAgentId")
         label = profile.get("profileLabel")
         if not all(isinstance(value, str) and value for value in (
@@ -291,6 +318,17 @@ class ProfileStore:
             bool(value.get("shareReplies", False)),
         )
 
+    def set_share_replies(self, enabled: bool) -> bool:
+        """Change only the local reply-sharing switch; keep the pairing as is."""
+        if self.load_connection() is None:
+            return False
+        value = _read_json(self.connection_path)
+        if value is None:
+            return False
+        value["shareReplies"] = bool(enabled)
+        _write_private_json(self.connection_path, value)
+        return True
+
     def clear_connection(self) -> None:
         try:
             self.connection_path.unlink()
@@ -301,9 +339,15 @@ class ProfileStore:
         safe = {
             key: item
             for key, item in value.items()
-            if key in {"blockedReason", "lastHttpStatus", "lastSuccessAt"}
-            and isinstance(item, (str, int))
+            if key in DELIVERY_STATE_KEYS and isinstance(item, (str, int))
         }
+        if not LAST_ERROR_KEYS & safe.keys():
+            # Keep the last delivery error visible in status until a newer one.
+            previous = self.load_delivery_state()
+            for key in LAST_ERROR_KEYS:
+                item = previous.get(key)
+                if isinstance(item, (str, int)):
+                    safe[key] = item
         _write_private_json(self.delivery_state_path, safe)
 
     def load_delivery_state(self) -> dict[str, Any]:

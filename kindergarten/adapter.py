@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from . import PLUGIN_VERSION
 from .config import ProfileStore, RuntimeIdentity
+from .migration import migrate_profile
 from .outbox import SerialOutbox
 from .sanitize import sanitize_display_text
+
+
+logger = logging.getLogger("kirara")
 
 
 def _utc_now() -> str:
@@ -72,6 +77,24 @@ class KindergartenHookAdapter:
         self.outbox = outbox or SerialOutbox(self.store)
 
     def start(self) -> None:
+        try:
+            migration = migrate_profile(self.store)
+        except Exception as error:  # never block Hermes start-up
+            logger.warning(
+                "Kirara could not check the 0.1.x pairing (%s); run 'hermes kirara migrate'.",
+                type(error).__name__,
+            )
+        else:
+            if migration["status"] == "migrated":
+                logger.warning(
+                    "Kirara carried over the 0.1.x pairing of Agent %s; no new pairing needed.",
+                    migration["nativeAgentId"],
+                )
+            if migration["legacyPlugin"] == "enabled":
+                logger.warning(
+                    "The old oc-kindergarten plugin is still enabled. Disable it: "
+                    "hermes plugins disable oc-kindergarten (do not unpair it first)."
+                )
         self.store.load_or_create_identity()
         if self.store.load_connection() is not None:
             self.outbox.start()
