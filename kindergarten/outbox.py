@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -16,6 +17,13 @@ from .config import Connection, ProfileStore
 
 MAX_OUTBOX_ITEMS = 500
 MAX_OUTBOX_BYTES = 5 * 1024 * 1024
+ROUND_BACKOFF_START_SECONDS = 2.0
+ROUND_BACKOFF_MAX_SECONDS = 300.0
+# A queued event whose rounds keep raising is set aside after this many tries.
+MAX_HEAD_FAILURES = 5
+MAX_QUARANTINE_ITEMS = 50
+
+logger = logging.getLogger("kirara")
 
 
 def _write_item(path: Path, value: dict[str, Any]) -> None:
@@ -60,6 +68,10 @@ class SerialOutbox:
         self._preview: tuple[Path, Connection, str, float] | None = None
         self._thread: threading.Thread | None = None
         self._stopped = False
+        self._failed_rounds = 0
+        self._head_path: Path | None = None
+        self._failing_head: Path | None = None
+        self._head_failures = 0
 
     def start(self) -> None:
         with self._condition:
@@ -123,10 +135,23 @@ class SerialOutbox:
                 pass
         return total
 
+    @property
+    def quarantine_dir(self) -> Path:
+        return self.store.outbox_dir / "quarantine"
+
+    def _quarantined_paths(self) -> list[Path]:
+        try:
+            return sorted(self.quarantine_dir.glob("*.json"))
+        except OSError:
+            return []
+
+    def quarantined_count(self) -> int:
+        return len(self._quarantined_paths())
+
     def clear(self) -> None:
         with self._condition:
             self._preview = None
-        for path in self._paths():
+        for path in [*self._paths(), *self._quarantined_paths()]:
             try:
                 path.unlink()
             except FileNotFoundError:
@@ -138,6 +163,7 @@ class SerialOutbox:
             self._condition.notify_all()
 
     def flush_once(self) -> bool:
+        self._head_path = None
         connection = self.connection_loader()
         if connection is None:
             return False
@@ -148,16 +174,23 @@ class SerialOutbox:
         if not paths:
             return False
         path = paths[0]
+        self._head_path = path
         item = self._read_item(path)
         if item is None:
             self._unlink(path)
             return True
-        if float(item.get("nextAttemptAt", 0)) > self.clock():
-            return False
+        try:
+            next_attempt_at = float(item.get("nextAttemptAt", 0))
+            int(item.get("attempt", 0))
+        except (TypeError, ValueError):
+            next_attempt_at = None
         payload = item.get("payload")
-        if not isinstance(payload, dict):
+        if next_attempt_at is None or not isinstance(payload, dict):
+            # A damaged queue item must not block the items behind it.
             self._unlink(path)
             return True
+        if next_attempt_at > self.clock():
+            return False
         client = self.client_factory(connection.endpoint)
         if isinstance(payload.get("data"), dict):
             # Old plugin versions could have left plaintext in a pending item.
@@ -179,11 +212,70 @@ class SerialOutbox:
             with self._condition:
                 if self._stopped:
                     return
-            progressed = self.flush_once()
+            try:
+                progressed = self.flush_once()
+            except Exception as error:
+                # One bad round must never end delivery for the whole process.
+                delay = self._round_failed(error)
+                deadline = time.monotonic() + delay
+                with self._condition:
+                    while not self._stopped:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._condition.wait(timeout=remaining)
+                continue
+            self._failed_rounds = 0
             with self._condition:
                 if self._stopped:
                     return
                 self._condition.wait(timeout=0.05 if progressed else 1.0)
+
+    def _round_failed(self, error: Exception) -> float:
+        head = self._head_path
+        if head is not None and head == self._failing_head:
+            self._head_failures += 1
+        else:
+            self._failing_head = head
+            self._head_failures = 1 if head is not None else 0
+        if head is not None and self._head_failures >= MAX_HEAD_FAILURES:
+            self._quarantine(head)
+            self._failing_head = None
+            self._head_failures = 0
+            self._failed_rounds = 0
+            logger.warning(
+                "Kirara set aside a queued event that kept failing (%s); continuing.",
+                type(error).__name__,
+            )
+            self._record_error(type(error).__name__, "event_quarantined")
+            return 0.0
+        self._failed_rounds += 1
+        delay = min(
+            ROUND_BACKOFF_MAX_SECONDS,
+            ROUND_BACKOFF_START_SECONDS * 2 ** min(self._failed_rounds - 1, 16),
+        )
+        # Type name only: exception text could echo queued data or a URL.
+        logger.warning(
+            "Kirara delivery round failed (%s); retrying in %.0f s.",
+            type(error).__name__,
+            delay,
+        )
+        self._record_error(type(error).__name__, "unexpected_error")
+        return delay
+
+    def _record_error(self, error_type: str, reason: str) -> None:
+        try:
+            state = self.store.load_delivery_state()
+            state.update(
+                {
+                    "lastErrorAt": _utc_now(),
+                    "lastErrorType": error_type[:64],
+                    "lastErrorReason": reason[:64],
+                }
+            )
+            self.store.save_delivery_state(state)
+        except Exception:
+            pass
 
     def _handle_outcome(
         self,
@@ -204,6 +296,10 @@ class SerialOutbox:
                     "lastHttpStatus": outcome.status or 0,
                 }
             )
+            self._record_error(
+                f"HTTP {outcome.status}" if outcome.status else "HttpOutcome",
+                outcome.category,
+            )
             return
         if outcome.category == "client_error":
             self._unlink(path)
@@ -217,6 +313,24 @@ class SerialOutbox:
         _write_item(path, item)
         if outcome.status is not None:
             self.store.save_delivery_state({"lastHttpStatus": outcome.status})
+        self._record_error(
+            f"HTTP {outcome.status}" if outcome.status else "HttpOutcome",
+            outcome.category,
+        )
+
+    def _quarantine(self, path: Path) -> None:
+        """Move one event out of the queue; never keep reply text on disk."""
+        try:
+            item = self._read_item(path)
+            if item is not None:
+                payload = item.get("payload")
+                if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                    payload["data"].pop("messageContent", None)
+                _write_item(self.quarantine_dir / path.name, item)
+                for old in self._quarantined_paths()[:-MAX_QUARANTINE_ITEMS]:
+                    self._unlink(old)
+        finally:
+            self._unlink(path)
 
     def _read_item(self, path: Path) -> dict[str, Any] | None:
         try:

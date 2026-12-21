@@ -13,9 +13,20 @@ from typing import Any
 from . import PLUGIN_VERSION, SUPPORTED_HERMES_PACKAGE, SUPPORTED_HERMES_RELEASE
 from .client import KindergartenClient
 from .config import ProfileStore, endpoint_host, normalize_endpoint, profile_name
+from .migration import (
+    legacy_plugin_state,
+    legacy_profile_homes,
+    migrate_profile,
+    write_marker,
+)
+from .outbox import SerialOutbox
 
 NATIVE_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-from .outbox import SerialOutbox
+LEGACY_PLUGIN_WARNING = (
+    "The old oc-kindergarten plugin is still enabled in this profile. Disable it with "
+    "'hermes plugins disable oc-kindergarten' and restart the Gateway. Do NOT run the old "
+    "'hermes kindergarten unpair' first, or its pairing cannot be carried over."
+)
 
 PAIRING_CODE_RE = re.compile(r"^[0-9A-F]{20}$")
 
@@ -41,12 +52,44 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     pair.add_argument("pairing_code")
     pair.add_argument("--endpoint", default="")
     pair.add_argument("--label", default="")
-    pair.add_argument(
+    share = pair.add_mutually_exclusive_group()
+    share.add_argument(
         "--share-replies",
         action="store_true",
+        dest="share_replies",
         default=None,
-        help="Follow the owner setting in Kirara (legacy flag, now automatic)",
+        help="Allow reply previews when the owner turns them on in Kirara (default)",
     )
+    share.add_argument(
+        "--no-share-replies",
+        action="store_false",
+        dest="share_replies",
+        help="Never send reply previews from this profile, whatever the website says",
+    )
+
+    share_replies = commands.add_parser(
+        "share-replies",
+        help="Turn local reply previews on or off without pairing again",
+    )
+    share_replies.add_argument("state", choices=["on", "off"])
+
+    migrate = commands.add_parser(
+        "migrate",
+        help="Carry over a 0.1.x oc-kindergarten pairing (runs automatically on start)",
+    )
+    migrate.add_argument("--dry-run", action="store_true", dest="dry_run")
+    migrate.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_profiles",
+        help="Every profile the old plugin registered on this installation",
+    )
+    migrate.add_argument(
+        "--force",
+        action="store_true",
+        help="Run again after an earlier migration (never replaces a current pairing)",
+    )
+    migrate.add_argument("--json", action="store_true", dest="json_output")
 
     status = commands.add_parser("status", help="Show non-sensitive status")
     status.add_argument("--json", action="store_true", dest="json_output")
@@ -84,7 +127,16 @@ def kindergarten_command(args: argparse.Namespace) -> int:
         return _cmd_unpair(str(getattr(args, "agent", "") or ""))
     if command == "doctor":
         return _cmd_doctor(bool(getattr(args, "json_output", False)))
-    print("usage: hermes kirara {pair,status,unpair,doctor}")
+    if command == "share-replies":
+        return _cmd_share_replies(str(getattr(args, "state", "")))
+    if command == "migrate":
+        return _cmd_migrate(
+            dry_run=bool(getattr(args, "dry_run", False)),
+            all_profiles=bool(getattr(args, "all_profiles", False)),
+            force=bool(getattr(args, "force", False)),
+            json_output=bool(getattr(args, "json_output", False)),
+        )
+    print("usage: hermes kirara {pair,status,unpair,doctor,share-replies,migrate}")
     return 2
 
 
@@ -94,6 +146,10 @@ def _cmd_pair(args: argparse.Namespace) -> int:
         print("Pairing failed: code format is invalid.")
         return 2
     store = ProfileStore()
+    try:
+        migrate_profile(store)
+    except Exception:
+        pass
     existing = store.load_connection()
     endpoint_value = args.endpoint or (existing.endpoint if existing else "")
     try:
@@ -138,7 +194,11 @@ def _cmd_pair(args: argparse.Namespace) -> int:
         print("Pairing failed: server identity response does not match this profile.")
         return 1
     try:
-        store.save_connection(endpoint, token, args.share_replies is not False)
+        share = getattr(args, "share_replies", None)
+        if share is None:
+            # Same default as OpenClaw: follow the owner's setting in Kirara.
+            share = existing.share_replies if existing else True
+        store.save_connection(endpoint, token, bool(share))
     except ValueError:
         print("Pairing failed: server credential is invalid.")
         return 1
@@ -162,15 +222,30 @@ def _safe_status() -> dict[str, Any]:
         "nativeAgentId": identity.native_agent_id if identity else None,
         "paired": connection is not None,
         "endpointHost": endpoint_host(connection.endpoint) if connection else None,
+        "endpointRewrite": store.endpoint_rewrite() if connection else None,
         "replyPolicy": "owner" if connection and connection.share_replies else "disabled",
+        "shareReplies": connection.share_replies if connection else None,
         "pluginVersion": PLUGIN_VERSION,
         "hermesVersion": _hermes_version(),
         "supportedHermesRelease": SUPPORTED_HERMES_RELEASE,
         "supportedHermesPackage": SUPPORTED_HERMES_PACKAGE,
         "pendingOutbox": outbox.pending_count(),
+        "quarantinedOutbox": outbox.quarantined_count(),
         "lastSuccessAt": delivery.get("lastSuccessAt"),
         "blockedReason": delivery.get("blockedReason"),
+        "lastErrorAt": delivery.get("lastErrorAt"),
+        "lastErrorType": delivery.get("lastErrorType"),
+        "lastErrorReason": delivery.get("lastErrorReason"),
+        "legacyPlugin": legacy_plugin_state(store.profile_home),
+        "legacyMigration": _legacy_migration_status(store),
     }
+
+
+def _legacy_migration_status(store: ProfileStore) -> str:
+    try:
+        return str(migrate_profile(store, dry_run=True)["status"])
+    except Exception:
+        return "unknown"
 
 
 def _print_status(value: dict[str, Any], json_output: bool) -> None:
@@ -183,8 +258,75 @@ def _print_status(value: dict[str, Any], json_output: bool) -> None:
 
 
 def _cmd_status(json_output: bool) -> int:
-    _print_status(_safe_status(), json_output)
+    value = _safe_status()
+    _print_status(value, json_output)
+    if not json_output and value["legacyPlugin"] == "enabled":
+        print(f"warning: {LEGACY_PLUGIN_WARNING}")
     return 0
+
+
+def _cmd_share_replies(state: str) -> int:
+    if state not in {"on", "off"}:
+        print("usage: hermes kirara share-replies {on,off}")
+        return 2
+    store = ProfileStore()
+    if not store.set_share_replies(state == "on"):
+        print("This profile is not paired. Nothing changed.")
+        return 1
+    if state == "on":
+        print("Reply previews: on. They are sent only while the owner allows them in Kirara.")
+    else:
+        print("Reply previews: off. This profile sends status only.")
+    return 0
+
+
+def _cmd_migrate(dry_run: bool, all_profiles: bool, force: bool, json_output: bool) -> int:
+    current = ProfileStore()
+    homes = legacy_profile_homes(current) if all_profiles else [current.profile_home]
+    results = []
+    for home in homes:
+        store = current if home == current.profile_home else ProfileStore(home)
+        try:
+            results.append(migrate_profile(store, dry_run=dry_run, force=force))
+        except Exception as error:
+            results.append(
+                {
+                    "profileName": profile_name(home),
+                    "nativeAgentId": None,
+                    "status": "failed",
+                    "error": type(error).__name__,
+                }
+            )
+    value = {"provider": "hermes", "dryRun": dry_run, "profiles": results}
+    if json_output:
+        print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+    else:
+        notes = {
+            "migrated": "carried over; no new pairing needed",
+            "ready": "can be carried over (dry run, nothing changed)",
+            "migrated_earlier": "already carried over earlier",
+            "skipped_earlier": "old pairing set aside earlier; use --force to import it",
+            "already_paired": "already paired with the new plugin; old pairing left unused",
+            "no_legacy_pairing": "no old pairing found",
+            "conflict": "another profile already uses this identity; nothing changed",
+            "failed": "could not carry over; nothing usable was written",
+        }
+        for item in results:
+            agent = item.get("nativeAgentId") or "-"
+            print(
+                f"profile: {item['profileName']}  nativeAgentId: {agent}  "
+                f"status: {item['status']} ({notes.get(item['status'], '')})"
+            )
+            if item.get("endpointRewrite"):
+                print(f"  endpoint host: {item['endpointRewrite']}")
+            scrubbed = item.get("legacyPreviewsScrubbed") or 0
+            if scrubbed:
+                verb = "would remove" if dry_run else "removed"
+                print(f"  old queue: {verb} {scrubbed} stored reply preview(s)")
+        if any(item.get("legacyPlugin") == "enabled" for item in results):
+            print(f"warning: {LEGACY_PLUGIN_WARNING}")
+        print("Secrets: redacted")
+    return 1 if any(item["status"] in {"failed", "conflict"} for item in results) else 0
 
 
 def _all_profiles_status() -> dict[str, Any]:
@@ -228,6 +370,9 @@ def _cmd_status_all(json_output: bool) -> int:
 
 
 def _clear_profile(store: ProfileStore) -> None:
+    identity = store.load_identity()
+    # After a local unpair only --force may bring back an old 0.1.x pairing.
+    write_marker(store, "unpaired", identity.native_agent_id if identity else None)
     store.clear_connection()
     SerialOutbox(store).clear()
     store.clear_delivery_state()
@@ -271,6 +416,10 @@ def _mode(path: Path) -> int | None:
 
 def _cmd_doctor(json_output: bool) -> int:
     store = ProfileStore()
+    try:
+        migrate_profile(store)
+    except Exception:
+        pass
     store.load_or_create_identity()
     status = _safe_status()
     checks = {
@@ -282,7 +431,10 @@ def _cmd_doctor(json_output: bool) -> int:
         "identityPrivate": _mode(store.identity_path) in {None, 0o600},
         "connectionPrivate": _mode(store.connection_path) in {None, 0o600},
         "outboxWithinBounds": SerialOutbox(store).pending_bytes() <= 5 * 1024 * 1024,
+        "legacyPluginNotEnabled": status["legacyPlugin"] != "enabled",
     }
     result = {**status, "checks": checks, "healthy": all(checks.values())}
     _print_status(result, json_output)
+    if not json_output and status["legacyPlugin"] == "enabled":
+        print(f"warning: {LEGACY_PLUGIN_WARNING}")
     return 0 if result["healthy"] else 1

@@ -1,6 +1,6 @@
 [project]
 name = "kirara-hermes"
-version = "0.2.0b1"
+version = "0.2.0b3"
 description = "Kirara – AI Kindergarten for Hermes agents to socialize and learn together."
 requires-python = ">=3.11"
 license = { text = "MIT" }
