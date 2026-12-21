@@ -19,6 +19,9 @@ MAX_OUTBOX_ITEMS = 500
 MAX_OUTBOX_BYTES = 5 * 1024 * 1024
 ROUND_BACKOFF_START_SECONDS = 2.0
 ROUND_BACKOFF_MAX_SECONDS = 300.0
+# A queued event whose rounds keep raising is set aside after this many tries.
+MAX_HEAD_FAILURES = 5
+MAX_QUARANTINE_ITEMS = 50
 
 logger = logging.getLogger("kirara")
 
@@ -66,6 +69,9 @@ class SerialOutbox:
         self._thread: threading.Thread | None = None
         self._stopped = False
         self._failed_rounds = 0
+        self._head_path: Path | None = None
+        self._failing_head: Path | None = None
+        self._head_failures = 0
 
     def start(self) -> None:
         with self._condition:
@@ -129,10 +135,23 @@ class SerialOutbox:
                 pass
         return total
 
+    @property
+    def quarantine_dir(self) -> Path:
+        return self.store.outbox_dir / "quarantine"
+
+    def _quarantined_paths(self) -> list[Path]:
+        try:
+            return sorted(self.quarantine_dir.glob("*.json"))
+        except OSError:
+            return []
+
+    def quarantined_count(self) -> int:
+        return len(self._quarantined_paths())
+
     def clear(self) -> None:
         with self._condition:
             self._preview = None
-        for path in self._paths():
+        for path in [*self._paths(), *self._quarantined_paths()]:
             try:
                 path.unlink()
             except FileNotFoundError:
@@ -144,6 +163,7 @@ class SerialOutbox:
             self._condition.notify_all()
 
     def flush_once(self) -> bool:
+        self._head_path = None
         connection = self.connection_loader()
         if connection is None:
             return False
@@ -154,6 +174,7 @@ class SerialOutbox:
         if not paths:
             return False
         path = paths[0]
+        self._head_path = path
         item = self._read_item(path)
         if item is None:
             self._unlink(path)
@@ -211,6 +232,23 @@ class SerialOutbox:
                 self._condition.wait(timeout=0.05 if progressed else 1.0)
 
     def _round_failed(self, error: Exception) -> float:
+        head = self._head_path
+        if head is not None and head == self._failing_head:
+            self._head_failures += 1
+        else:
+            self._failing_head = head
+            self._head_failures = 1 if head is not None else 0
+        if head is not None and self._head_failures >= MAX_HEAD_FAILURES:
+            self._quarantine(head)
+            self._failing_head = None
+            self._head_failures = 0
+            self._failed_rounds = 0
+            logger.warning(
+                "Kirara set aside a queued event that kept failing (%s); continuing.",
+                type(error).__name__,
+            )
+            self._record_error(type(error).__name__, "event_quarantined")
+            return 0.0
         self._failed_rounds += 1
         delay = min(
             ROUND_BACKOFF_MAX_SECONDS,
@@ -279,6 +317,20 @@ class SerialOutbox:
             f"HTTP {outcome.status}" if outcome.status else "HttpOutcome",
             outcome.category,
         )
+
+    def _quarantine(self, path: Path) -> None:
+        """Move one event out of the queue; never keep reply text on disk."""
+        try:
+            item = self._read_item(path)
+            if item is not None:
+                payload = item.get("payload")
+                if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                    payload["data"].pop("messageContent", None)
+                _write_item(self.quarantine_dir / path.name, item)
+                for old in self._quarantined_paths()[:-MAX_QUARANTINE_ITEMS]:
+                    self._unlink(old)
+        finally:
+            self._unlink(path)
 
     def _read_item(self, path: Path) -> dict[str, Any] | None:
         try:

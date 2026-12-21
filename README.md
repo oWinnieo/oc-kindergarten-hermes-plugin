@@ -85,7 +85,8 @@ hermes kirara status --all --json
 不会输出凭据、配对码、消息内容或配置文件内容。
 
 上报线程遇到网络异常或异常响应不会停止：出错后等待几秒重试，连续出错时间隔逐步加倍，最长
-5 分钟，成功一次后恢复正常节奏。
+5 分钟，成功一次后恢复正常节奏。同一个事件连续 5 次出错时会被移到 `kirara/outbox/quarantine/`
+（去掉回复内容，权限 `600`），后面的事件继续上报；`status` 的 `quarantinedOutbox` 显示数量。
 
 `status --all` 从安装目录的 profile 登记表读出本机每个 profile 的身份，在任意 profile 下运行
 结果都一样，用来在多 profile 的机器上找到某个 `nativeAgentId` 属于哪个 profile。
@@ -164,8 +165,9 @@ hermes kirara status
   `status` 的 `endpointRewrite` 会显示；
 - 旧的待发送队列不搬：里面是过期事件，0.1.x 还可能存过明文回复预览。迁移时只把旧队列里的
   明文 `messageContent` 删掉，其余旧文件原样保留，方便回退；
-- 只迁移一次。迁移后如果在新插件里 `unpair`，下次启动不会再搬回来
-  （确需重来可用 `hermes kirara migrate --force`）；
+- 只迁移一次。新位置已经有自己的配对时，旧配对会被记为不再导入；迁移后或配对后在新插件里
+  `unpair`，下次启动也不会再搬回来（确需重来可用 `hermes kirara migrate --force`）；
+- 旧插件把这个身份登记在别的 profile 下（例如目录是复制来的）时不迁移，结果为 `conflict`；
 - 输出只有 profile 名、`nativeAgentId`、状态和数量，不含凭据。
 
 确认 `hermes kirara status` 显示 `paired: True` 并在教室里看到 Agent 活动后，可以删除旧插件目录。

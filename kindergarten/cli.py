@@ -13,7 +13,12 @@ from typing import Any
 from . import PLUGIN_VERSION, SUPPORTED_HERMES_PACKAGE, SUPPORTED_HERMES_RELEASE
 from .client import KindergartenClient
 from .config import ProfileStore, endpoint_host, normalize_endpoint, profile_name
-from .migration import legacy_plugin_state, legacy_profile_homes, migrate_profile
+from .migration import (
+    legacy_plugin_state,
+    legacy_profile_homes,
+    migrate_profile,
+    write_marker,
+)
 from .outbox import SerialOutbox
 
 NATIVE_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -225,6 +230,7 @@ def _safe_status() -> dict[str, Any]:
         "supportedHermesRelease": SUPPORTED_HERMES_RELEASE,
         "supportedHermesPackage": SUPPORTED_HERMES_PACKAGE,
         "pendingOutbox": outbox.pending_count(),
+        "quarantinedOutbox": outbox.quarantined_count(),
         "lastSuccessAt": delivery.get("lastSuccessAt"),
         "blockedReason": delivery.get("blockedReason"),
         "lastErrorAt": delivery.get("lastErrorAt"),
@@ -299,6 +305,7 @@ def _cmd_migrate(dry_run: bool, all_profiles: bool, force: bool, json_output: bo
             "migrated": "carried over; no new pairing needed",
             "ready": "can be carried over (dry run, nothing changed)",
             "migrated_earlier": "already carried over earlier",
+            "skipped_earlier": "old pairing set aside earlier; use --force to import it",
             "already_paired": "already paired with the new plugin; old pairing left unused",
             "no_legacy_pairing": "no old pairing found",
             "conflict": "another profile already uses this identity; nothing changed",
@@ -363,6 +370,9 @@ def _cmd_status_all(json_output: bool) -> int:
 
 
 def _clear_profile(store: ProfileStore) -> None:
+    identity = store.load_identity()
+    # After a local unpair only --force may bring back an old 0.1.x pairing.
+    write_marker(store, "unpaired", identity.native_agent_id if identity else None)
     store.clear_connection()
     SerialOutbox(store).clear()
     store.clear_delivery_state()

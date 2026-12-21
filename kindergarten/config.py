@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import tempfile
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +44,10 @@ def rewrite_legacy_host(url: str) -> tuple[str, str | None, str | None]:
     """
     match = _LEGACY_HOST_RE.match(url)
     if not match:
+        return url, None, None
+    authority = re.split(r"[/?#]", url[len(match.group(1)):], maxsplit=1)[0]
+    if "@" in authority:
+        # Userinfo would make the real host something else; leave it to validation.
         return url, None, None
     old_host = match.group(2).lower()
     new_host = LEGACY_HOSTS[old_host]
@@ -129,6 +135,26 @@ def write_private_json(path: Path, value: dict[str, Any]) -> None:
 _write_private_json = write_private_json
 
 
+@contextlib.contextmanager
+def registry_lock(path: Path) -> Iterator[None]:
+    """Serialise read-modify-write of an installation registry across processes."""
+    try:
+        import fcntl
+    except ImportError:  # not available on Windows; best effort there
+        yield
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
+
 @dataclass(frozen=True)
 class RuntimeIdentity:
     runtime_instance_id: str
@@ -166,6 +192,12 @@ class ProfileStore:
         self.delivery_state_path = self.profile_dir / "delivery-state.json"
 
     def load_or_create_identity(self, label: str | None = None) -> RuntimeIdentity:
+        # The registry prunes entries whose identity file is missing, so the
+        # registry update and this profile's identity write happen together.
+        with registry_lock(self.profile_registry_path):
+            return self._load_or_create_identity(label)
+
+    def _load_or_create_identity(self, label: str | None = None) -> RuntimeIdentity:
         instance = _read_json(self.instance_path) or {}
         runtime_id = instance.get("runtimeInstanceId")
         if not isinstance(runtime_id, str) or not runtime_id:

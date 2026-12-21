@@ -212,3 +212,55 @@ class ShareRepliesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuarantineTest(unittest.TestCase):
+    def test_head_item_that_keeps_raising_is_set_aside(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = ProfileStore(Path(temporary) / ".hermes")
+            store.load_or_create_identity("default")
+            store.save_connection("https://kindergarten.example", TOKEN)
+            sent = []
+
+            class Client:
+                def send_event(self, event, token):
+                    if event["bridgeEventId"] == "poison":
+                        raise RuntimeError("boom")
+                    sent.append(event["bridgeEventId"])
+                    return HttpOutcome(200, "success")
+
+            outbox = SerialOutbox(store, client_factory=lambda endpoint: Client())
+            store.outbox_dir.mkdir(parents=True)
+            poison = store.outbox_dir / "0001-poison.json"
+            poison.write_text(json.dumps({
+                "attempt": 0, "nextAttemptAt": 0,
+                "payload": {"bridgeEventId": "poison", "hook": "post_llm_call",
+                            "data": {"messageContent": "private words"}},
+            }))
+            (store.outbox_dir / "0002-ok.json").write_text(json.dumps({
+                "attempt": 0, "nextAttemptAt": 0, "payload": payload(2),
+            }))
+            delays = []
+            with self.assertLogs("kirara", level="WARNING"):
+                for _ in range(outbox_module.MAX_HEAD_FAILURES):
+                    with self.assertRaises(RuntimeError):
+                        outbox.flush_once()
+                    delays.append(outbox._round_failed(RuntimeError("boom")))
+            self.assertEqual(delays[-1], 0.0)
+            self.assertEqual(outbox.pending_count(), 1)
+            self.assertEqual(outbox.quarantined_count(), 1)
+            moved = next(outbox.quarantine_dir.glob("*.json"))
+            self.assertNotIn("private words", moved.read_text())
+            self.assertEqual(os.stat(moved).st_mode & 0o777, 0o600)
+            self.assertTrue(outbox.flush_once())
+            self.assertEqual(sent, ["event-2"])
+            self.assertEqual(store.load_delivery_state()["lastErrorReason"], "event_quarantined")
+            with patch.dict(os.environ, {"HERMES_HOME": str(store.profile_home)}):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    kindergarten_command(
+                        argparse.Namespace(kindergarten_command="status", json_output=True)
+                    )
+            self.assertEqual(json.loads(output.getvalue())["quarantinedOutbox"], 1)
+            outbox.clear()
+            self.assertEqual(outbox.quarantined_count(), 0)

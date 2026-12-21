@@ -246,3 +246,84 @@ class MigrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFollowUpTest(unittest.TestCase):
+    def test_local_unpair_is_not_undone_when_new_pairing_existed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / ".hermes"
+            legacy_profile(home)
+            store = ProfileStore(home)
+            store.load_or_create_identity("default")
+            store.save_connection("https://kindergarten.example", NEW_TOKEN)
+            fresh_identity = store.load_identity()
+            self.assertEqual(migrate_profile(store)["status"], "already_paired")
+            with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+                code, _ = run(argparse.Namespace(kindergarten_command="unpair", agent=""))
+            self.assertEqual(code, 0)
+            result = migrate_profile(store)
+            self.assertEqual(result["status"], "skipped_earlier")
+            self.assertIsNone(store.load_connection())
+            self.assertEqual(store.load_identity(), fresh_identity)
+            # Only an explicit --force brings the old pairing back.
+            self.assertEqual(migrate_profile(store, force=True)["status"], "migrated")
+            self.assertEqual(store.load_connection().token, OLD_TOKEN)
+
+    def test_unpair_after_migration_is_not_undone(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / ".hermes"
+            legacy_profile(home)
+            store = ProfileStore(home)
+            self.assertEqual(migrate_profile(store)["status"], "migrated")
+            with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+                run(argparse.Namespace(kindergarten_command="unpair", agent=""))
+            self.assertEqual(migrate_profile(store)["status"], "migrated_earlier")
+            self.assertIsNone(store.load_connection())
+
+    def test_copied_profile_cannot_take_over_another_profiles_pairing(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / ".hermes"
+            original = root / "profiles" / "original"
+            copy = root / "profiles" / "copy"
+            legacy_profile(original)
+            shutil.copytree(original / "kindergarten", copy / "kindergarten")
+            copied = ProfileStore(copy)
+            self.assertEqual(migrate_profile(copied)["status"], "conflict")
+            self.assertIsNone(copied.load_connection())
+            owner = ProfileStore(original)
+            self.assertEqual(migrate_profile(owner)["status"], "migrated")
+            self.assertEqual(owner.load_connection().token, OLD_TOKEN)
+
+    def test_old_registry_without_entry_still_migrates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / ".hermes"
+            legacy_profile(home)
+            (home / "kindergarten" / "profiles.json").unlink()
+            self.assertEqual(migrate_profile(ProfileStore(home))["status"], "migrated")
+
+    def test_userinfo_urls_are_not_rewritten(self):
+        from kindergarten.config import rewrite_legacy_host
+
+        for url in (
+            "https://kindergarten.rococo.dev:1@evil.example/api",
+            "https://kindergarten-dev.rococo.dev@evil.example",
+        ):
+            self.assertEqual(rewrite_legacy_host(url), (url, None, None))
+
+    def test_registry_writes_from_many_profiles_are_not_lost(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / ".hermes"
+            stores = [ProfileStore(root / "profiles" / f"p{i}") for i in range(8)]
+            threads = [
+                threading.Thread(target=store.load_or_create_identity) for store in stores
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            registered = stores[0].registered_profile_homes()
+            self.assertEqual(len(registered), 8)

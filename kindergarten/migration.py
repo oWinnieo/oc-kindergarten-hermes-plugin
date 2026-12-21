@@ -21,6 +21,7 @@ from .config import (
     get_installation_home,
     normalize_endpoint,
     profile_name,
+    registry_lock,
     rewrite_legacy_host,
     write_private_json,
 )
@@ -162,17 +163,52 @@ def legacy_plugin_state(profile_home: Path) -> str:
 
 def _register_identity(store: ProfileStore, native_id: str) -> None:
     location = str(store.identity_path.resolve())
-    registry = _read_json(store.profile_registry_path) or {}
-    profiles = registry.get("profiles")
-    if not isinstance(profiles, dict):
-        profiles = {}
-    profiles = {
-        key: value
-        for key, value in profiles.items()
-        if isinstance(key, str) and isinstance(value, str) and value != location
+    with registry_lock(store.profile_registry_path):
+        registry = _read_json(store.profile_registry_path) or {}
+        profiles = registry.get("profiles")
+        if not isinstance(profiles, dict):
+            profiles = {}
+        profiles = {
+            key: value
+            for key, value in profiles.items()
+            if isinstance(key, str) and isinstance(value, str) and value != location
+        }
+        profiles[native_id] = location
+        write_private_json(
+            store.profile_registry_path, {"schemaVersion": 1, "profiles": profiles}
+        )
+
+
+def write_marker(store: ProfileStore, status: str, native_id: str | None = None) -> None:
+    """Record that the 0.1.x pairing must not be imported again without --force.
+
+    status: migrated | skipped (this profile had its own pairing) | unpaired.
+    """
+    if _read_json(marker_path(store)) is not None:
+        return
+    value: dict[str, Any] = {
+        "schemaVersion": 1,
+        "source": LEGACY_PLUGIN_NAME,
+        "status": status,
+        "recordedAt": _utc_now(),
     }
-    profiles[native_id] = location
-    write_private_json(store.profile_registry_path, {"schemaVersion": 1, "profiles": profiles})
+    if native_id:
+        value["nativeAgentId"] = native_id
+    write_private_json(marker_path(store), value)
+
+
+def _owned_by_this_profile(profile_home: Path, native_id: str) -> bool:
+    """False if 0.1.x registered this identity to another profile (a copied dir)."""
+    registry = _read_json(legacy_installation_dir(profile_home) / "profiles.json") or {}
+    entries = registry.get("profiles")
+    location = entries.get(native_id) if isinstance(entries, dict) else None
+    if not isinstance(location, str):
+        return True
+    own = (legacy_profile_dir(profile_home) / "identity.json").resolve()
+    try:
+        return Path(location).resolve() == own
+    except OSError:
+        return False
 
 
 def migrate_profile(
@@ -183,8 +219,8 @@ def migrate_profile(
     After a migration a marker stops it from running again, so a later local
     unpair is not undone on the next start; `force` ignores only that marker.
 
-    status: migrated | ready (dry run) | migrated_earlier | already_paired |
-    no_legacy_pairing | conflict | failed. Never contains secrets.
+    status: migrated | ready (dry run) | migrated_earlier | skipped_earlier |
+    already_paired | no_legacy_pairing | conflict | failed. Never contains secrets.
     """
     result: dict[str, Any] = {
         "profileName": profile_name(store.profile_home),
@@ -196,16 +232,27 @@ def migrate_profile(
     if legacy_profile_dir(store.profile_home).exists():
         result["legacyPreviewsScrubbed"] = scrub_legacy_outbox(store.profile_home, dry_run)
     marker = _read_json(marker_path(store))
-    if marker is not None and not force:
-        result["status"] = "migrated_earlier"
-        if isinstance(marker.get("nativeAgentId"), str):
-            result["nativeAgentId"] = marker["nativeAgentId"]
-        return result
     current = store.load_connection()
     if current is not None:
         identity = store.load_identity()
-        result["status"] = "already_paired"
         result["nativeAgentId"] = identity.native_agent_id if identity else None
+        if marker is not None and marker.get("status", "migrated") == "migrated":
+            result["status"] = "migrated_earlier"
+            return result
+        result["status"] = "already_paired"
+        if not dry_run:
+            # The old pairing stays unused for good, so a later local unpair
+            # is not undone by importing it on the next start.
+            write_marker(store, "skipped", result["nativeAgentId"])
+        return result
+    if marker is not None and not force:
+        result["status"] = (
+            "migrated_earlier"
+            if marker.get("status", "migrated") == "migrated"
+            else "skipped_earlier"
+        )
+        if isinstance(marker.get("nativeAgentId"), str):
+            result["nativeAgentId"] = marker["nativeAgentId"]
         return result
     legacy = read_legacy_pairing(store.profile_home)
     if legacy is None:
@@ -215,8 +262,11 @@ def migrate_profile(
     if legacy["endpointRewrite"]:
         result["endpointRewrite"] = legacy["endpointRewrite"]
     owner = store.registered_profile_homes().get(native_id)
-    if owner is not None and owner.resolve() != store.profile_home.resolve():
-        # Another profile already uses this identity under the new plugin.
+    if (
+        owner is not None and owner.resolve() != store.profile_home.resolve()
+    ) or not _owned_by_this_profile(store.profile_home, native_id):
+        # Another profile uses this identity (new registry), or 0.1.x registered
+        # it to another profile, so these files are a copy: never take them over.
         result["status"] = "conflict"
         return result
     if dry_run:
@@ -248,15 +298,11 @@ def migrate_profile(
         result["status"] = "failed"
         return result
     store.clear_delivery_state()
-    write_private_json(
-        marker_path(store),
-        {
-            "schemaVersion": 1,
-            "source": LEGACY_PLUGIN_NAME,
-            "nativeAgentId": native_id,
-            "migratedAt": _utc_now(),
-        },
-    )
+    try:
+        marker_path(store).unlink()  # replace a skipped/unpaired marker on --force
+    except FileNotFoundError:
+        pass
+    write_marker(store, "migrated", native_id)
     result["status"] = "migrated"
     return result
 
