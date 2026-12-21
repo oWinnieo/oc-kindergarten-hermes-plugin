@@ -56,6 +56,8 @@ class SerialOutbox:
         self.client_factory = client_factory or (lambda endpoint: KindergartenClient(endpoint))
         self.clock = clock
         self._condition = threading.Condition()
+        # At most one recent preview, never persisted or reused on retries.
+        self._preview: tuple[Path, Connection, str, float] | None = None
         self._thread: threading.Thread | None = None
         self._stopped = False
 
@@ -85,6 +87,15 @@ class SerialOutbox:
             return False
         safe_id = "".join(character for character in event_id if character.isalnum())[:80]
         path = self.store.outbox_dir / f"{time.time_ns():020d}-{safe_id}.json"
+        if isinstance(payload.get("data"), dict):
+            data = dict(payload["data"])
+            preview = data.pop("messageContent", None)
+            payload = {**payload, "data": data}
+            if preview and payload.get("hook") == "post_llm_call":
+                connection = self.connection_loader()
+                if connection and connection.share_replies:
+                    with self._condition:
+                        self._preview = (path, connection, preview, self.clock())
         _write_item(
             path,
             {
@@ -113,6 +124,8 @@ class SerialOutbox:
         return total
 
     def clear(self) -> None:
+        with self._condition:
+            self._preview = None
         for path in self._paths():
             try:
                 path.unlink()
@@ -145,9 +158,19 @@ class SerialOutbox:
         if not isinstance(payload, dict):
             self._unlink(path)
             return True
-        outcome = self.client_factory(connection.endpoint).send_event(
-            payload, connection.token
-        )
+        client = self.client_factory(connection.endpoint)
+        if isinstance(payload.get("data"), dict):
+            # Old plugin versions could have left plaintext in a pending item.
+            payload["data"].pop("messageContent", None)
+        with self._condition:
+            preview = self._preview
+            if preview and (preview[0] == path or self.clock() - preview[3] > 15):
+                self._preview = None
+        if (preview and preview[0] == path and preview[1] == connection
+                and self.clock() - preview[3] <= 15 and connection.share_replies
+                and client.allows_preview(payload, connection.token)):
+            payload = {**payload, "data": {**payload["data"], "messageContent": preview[2]}}
+        outcome = client.send_event(payload, connection.token)
         self._handle_outcome(path, item, outcome)
         return True
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0-beta.2 (2026-12-21)
+
+- Require fresh owner consent before sending private reply previews. Queue status only on disk.
+
 ## 0.2.0-beta.1 (2026-12-21)
 
 - Rename the distribution to kirara-hermes and register the kirara plugin and hermes kirara command.

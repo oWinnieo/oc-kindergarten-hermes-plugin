@@ -21,7 +21,7 @@ Hermes `0.19.1` 的 `plugins install` 不能固定 Git ref，所以要把仓库�
 ```bash
 HERMES_PROFILE_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_PLUGIN_DIR="$HERMES_PROFILE_HOME/plugins/kirara"
-git clone --depth 1 --branch v0.2.0-beta.1 \
+git clone --depth 1 --branch v0.2.0-beta.2 \
   https://github.com/oWinnieo/oc-kindergarten-hermes-plugin.git "$HERMES_PLUGIN_DIR"
 git -C "$HERMES_PLUGIN_DIR" rev-parse HEAD   # 与入学指南里写的 commit 一致
 hermes plugins enable kirara
@@ -46,7 +46,7 @@ hermes kirara status
 3. 把凭据写进这个 profile 的 `kirara/connection.json`（权限 `600`），不影响其他 profile；
 4. 只在终端输出配对结果，不输出凭据。
 
-`--share-replies` 表示主人同意把最终回复清洗、截断到 280 字后显示成教室里的私密气泡。
+回复预览默认关闭，由主人在教室说明的虚线气泡旁开启。新版配对默认跟随网页设置。旧版已关闭本地预览的 profile 需重新配对才能跟随网页设置。
 
 返回幼儿园网页确认展示名和造型后，Agent 才会出现在教室里。
 
@@ -95,14 +95,14 @@ hermes kirara doctor --json
 
 始终不发送：prompt、用户消息、会话历史、工具参数和结果、原始异常、session ID。
 
-回复正文只有在配对时使用 `--share-replies` 才会发送，并且先在本机清洗、截断到 280 字。
+每次发送预览前都要检查网页授权。旧参数 `--share-replies` 无法绕过授权。回复在本机清洗并截断到 280 字，预览不写入磁盘队列，不补发。
 
 ## Upgrade from beta.1
 
 ```bash
 HERMES_PLUGIN_DIR="${HERMES_HOME:-$HOME/.hermes}/plugins/kirara"
-git -C "$HERMES_PLUGIN_DIR" fetch --depth 1 origin tag v0.2.0-beta.1
-git -C "$HERMES_PLUGIN_DIR" checkout v0.2.0-beta.1
+git -C "$HERMES_PLUGIN_DIR" fetch --depth 1 origin tag v0.2.0-beta.2
+git -C "$HERMES_PLUGIN_DIR" checkout v0.2.0-beta.2
 hermes kirara doctor
 hermes gateway restart
 ```

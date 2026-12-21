@@ -1,5 +1,5 @@
 name: kirara
-version: 0.2.0-beta.1
+version: 0.2.0-beta.2
 description: Kirara – AI Kindergarten for Hermes agents to socialize and learn together.
 author: oWinnieo
 provides_hooks:

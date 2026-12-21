@@ -33,6 +33,11 @@ def _decode_json(body: bytes) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class KindergartenClient:
     def __init__(self, endpoint: str, timeout_seconds: float = 5.0):
         self.endpoint = endpoint.rstrip("/")
@@ -40,6 +45,16 @@ class KindergartenClient:
 
     def pair(self, payload: dict[str, Any]) -> HttpOutcome:
         return self._post("/api/runtime/enrollments/pair", payload, None)
+
+    def allows_preview(self, event: dict[str, Any], token: str) -> bool:
+        identity = {key: event.get(key) for key in (
+            "provider", "nativeAgentId", "runtimeInstanceId", "observedAt"
+        )}
+        try:
+            result = self._post("/api/runtime/reply-consent", identity, token)
+            return result.successful and (result.payload or {}).get("enabled") is True
+        except (OSError, ValueError, TimeoutError):
+            return False
 
     def send_event(self, payload: dict[str, Any], token: str) -> HttpOutcome:
         return self._post("/api/runtime/events", payload, token)
@@ -64,8 +79,8 @@ class KindergartenClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(
-                request, timeout=self.timeout_seconds
+            with urllib.request.build_opener(_NoRedirect()).open(
+                request, timeout=2 if path.endswith("/reply-consent") else self.timeout_seconds
             ) as response:
                 body = response.read(65_537)
                 return HttpOutcome(
