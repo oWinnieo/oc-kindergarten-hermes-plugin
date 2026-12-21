@@ -119,10 +119,10 @@ class ProfileStore:
     def __init__(self, profile_home: Path | None = None):
         self.profile_home = profile_home or get_profile_home()
         self.installation_home = get_installation_home(self.profile_home)
-        self.profile_dir = self.profile_home / "kindergarten"
-        self.instance_path = self.installation_home / "kindergarten" / "instance.json"
+        self.profile_dir = self.profile_home / "kirara"
+        self.instance_path = self.installation_home / "kirara" / "instance.json"
         self.profile_registry_path = (
-            self.installation_home / "kindergarten" / "profiles.json"
+            self.installation_home / "kirara" / "profiles.json"
         )
         self.identity_path = self.profile_dir / "identity.json"
         self.connection_path = self.profile_dir / "connection.json"
@@ -200,7 +200,7 @@ class ProfileStore:
         return RuntimeIdentity(runtime_id, native_id, normalized_label)
 
     def registered_profile_homes(self) -> dict[str, Path]:
-        """Profile homes on this installation, keyed by kindergarten nativeAgentId.
+        """Profile homes on this installation, keyed by Kirara nativeAgentId.
 
         Reads only the installation registry and each profile's identity file (no
         credentials). Stale entries whose identity no longer matches are skipped.
@@ -214,7 +214,7 @@ class ProfileStore:
             if not isinstance(native_id, str) or not isinstance(location, str):
                 continue
             identity_path = Path(location)
-            if identity_path.name != "identity.json" or identity_path.parent.name != "kindergarten":
+            if identity_path.name != "identity.json" or identity_path.parent.name != "kirara":
                 continue
             profile_home = identity_path.parent.parent
             identity = ProfileStore(profile_home).load_identity()

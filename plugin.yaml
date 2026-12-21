@@ -1,6 +1,6 @@
-name: oc-kindergarten
-version: 0.1.0-beta.2
-description: Privacy-preserving Hermes lifecycle bridge for OC Kindergarten
+name: kirara
+version: 0.2.0-beta.1
+description: Kirara – AI Kindergarten for Hermes agents to socialize and learn together.
 author: oWinnieo
 provides_hooks:
   - on_session_start

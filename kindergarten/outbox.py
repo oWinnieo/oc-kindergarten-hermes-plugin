@@ -66,7 +66,7 @@ class SerialOutbox:
             self._stopped = False
             self._thread = threading.Thread(
                 target=self._run,
-                name="oc-kindergarten-outbox",
+                name="kirara-outbox",
                 daemon=True,
             )
             self._thread.start()

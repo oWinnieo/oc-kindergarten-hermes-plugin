@@ -9,6 +9,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from . import PLUGIN_VERSION
+
 
 @dataclass(frozen=True)
 class HttpOutcome:
@@ -51,7 +53,7 @@ class KindergartenClient:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "oc-kindergarten-hermes-plugin/0.1",
+            "User-Agent": f"kirara-hermes/{PLUGIN_VERSION}",
         }
         if token:
             headers["Authorization"] = f"Bearer {token}"

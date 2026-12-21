@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0-beta.1 (2026-12-21)
+
+- Rename the distribution to kirara-hermes and register the kirara plugin and hermes kirara command.
+- Keep previous profile files intact. A fresh pairing and owner confirmation are required for the new profile directory.
+
 ## 0.1.0-beta.2 (2026-12-07)
 
 - `status` also prints the profile name and its non-sensitive kindergarten `nativeAgentId`.
