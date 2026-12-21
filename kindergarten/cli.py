@@ -1,4 +1,4 @@
-"""`hermes kindergarten` operator commands."""
+"""`hermes kirara` operator commands."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
         "--all",
         action="store_true",
         dest="all_profiles",
-        help="List every profile on this installation with its kindergarten identity",
+        help="List every profile on this installation with its Kirara identity",
     )
 
     unpair = commands.add_parser(
@@ -62,7 +62,7 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     unpair.add_argument(
         "--agent",
         default="",
-        help="Kindergarten nativeAgentId of the profile to unpair (see status --all)",
+        help="Kirara nativeAgentId of the profile to unpair (see status --all)",
     )
 
     doctor = commands.add_parser("doctor", help="Check profile-local setup")
@@ -83,7 +83,7 @@ def kindergarten_command(args: argparse.Namespace) -> int:
         return _cmd_unpair(str(getattr(args, "agent", "") or ""))
     if command == "doctor":
         return _cmd_doctor(bool(getattr(args, "json_output", False)))
-    print("usage: hermes kindergarten {pair,status,unpair,doctor}")
+    print("usage: hermes kirara {pair,status,unpair,doctor}")
     return 2
 
 
@@ -144,7 +144,7 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     outbox = SerialOutbox(store)
     outbox.reset_after_pair()
     outbox.start()
-    print("Paired. Return to the Kindergarten page for parent confirmation.")
+    print("Paired. Return to the Kirara page for parent confirmation.")
     return 0
 
 
@@ -215,7 +215,7 @@ def _cmd_status_all(json_output: bool) -> int:
         print(json.dumps(value, ensure_ascii=False, sort_keys=True))
         return 0
     if not value["profiles"]:
-        print("No Hermes profile on this installation has a kindergarten identity yet.")
+        print("No Hermes profile on this installation has a Kirara identity yet.")
         return 0
     for item in value["profiles"]:
         marker = " (current)" if item["current"] else ""
@@ -249,7 +249,7 @@ def _cmd_unpair(agent: str = "") -> int:
     home = homes.get(agent)
     if home is None:
         print(
-            "No Hermes profile on this installation has that kindergarten identity. "
+            "No Hermes profile on this installation has that Kirara identity. "
             "Nothing changed."
         )
         return 0

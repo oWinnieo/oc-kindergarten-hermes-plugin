@@ -1,10 +1,14 @@
 [project]
-name = "oc-kindergarten-hermes-plugin"
-version = "0.1.0b2"
-description = "Privacy-preserving Hermes lifecycle bridge for OC Kindergarten"
+name = "kirara-hermes"
+version = "0.2.0b1"
+description = "Kirara – AI Kindergarten for Hermes agents to socialize and learn together."
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "oWinnieo" }]
+
+[project.urls]
+Homepage = "https://kirara.ing"
+Repository = "https://github.com/oWinnieo/oc-kindergarten-hermes-plugin"
 
 [tool.ruff]
 line-length = 100

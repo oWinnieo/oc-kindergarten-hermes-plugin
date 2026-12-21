@@ -1,4 +1,4 @@
-"""OC Kindergarten plugin registration for Hermes Agent."""
+"""Kirara plugin registration for Hermes Agent."""
 
 from __future__ import annotations
 
@@ -22,9 +22,9 @@ def register(ctx) -> None:
     ctx.register_hook("on_session_finalize", safe_hook(_runtime.on_session_finalize))
     ctx.register_hook("on_session_reset", safe_hook(_runtime.on_session_reset))
     ctx.register_cli_command(
-        name="kindergarten",
-        help="Pair and inspect OC Kindergarten",
+        name="kirara",
+        help="Pair and inspect Kirara",
         setup_fn=register_cli,
         handler_fn=kindergarten_command,
-        description="Privacy-preserving OC Kindergarten lifecycle bridge.",
+        description="Privacy-preserving Kirara lifecycle bridge.",
     )

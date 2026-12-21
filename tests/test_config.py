@@ -12,6 +12,16 @@ TOKEN_B = "ockg_rt_" + "B" * 43
 
 
 class ProfileStoreTest(unittest.TestCase):
+    def test_kirara_uses_an_independent_profile_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / ".hermes"
+            store = ProfileStore(root)
+            self.assertEqual(store.profile_dir, root / "kirara")
+            self.assertEqual(store.instance_path.parent, root / "kirara")
+            self.assertEqual(store.profile_registry_path.parent, root / "kirara")
+            store.load_or_create_identity("default")
+            self.assertFalse((root / "kindergarten").exists())
+
     def test_profiles_share_installation_but_not_native_identity_or_credential(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / ".hermes"
